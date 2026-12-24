@@ -1,0 +1,88 @@
+name: Continuous Integration
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install package and test dependencies
+        run: python -m pip install --upgrade pip && pip install ".[dev]"
+      - name: Verify installed package import outside source tree
+        run: python -c "import os; os.chdir('/tmp'); import run_pilot; print(run_pilot.MASTER_SEED)"
+      - name: Run pytest
+        run: pytest -q
+      - name: Run unittest discovery
+        run: python3 -m unittest
+      - name: Smoke-test command-line interface (CLI) and validate JavaScript Object Notation (JSON) output
+        run: |
+          python3 run_pilot.py --streams 10 --dev-streams 10 --output /tmp/smoke_summary.json
+          python3 -c "import json; d = json.load(open('/tmp/smoke_summary.json')); expected = {'config', 'single_stage', 'covert_linear_penalty_q100', 'calibrated_taus', 'two_stage', 'imperfect_oracle_5pct', 'starvation_matched_baseline', 'slot_starvation', 'random_audit_baseline'}; assert set(d.keys()) == expected, set(d.keys()) ^ expected"
+
+  verify-committed-summary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install pinned reproduction environment
+        run: python -m pip install --upgrade pip && pip install "numpy==2.2.6"
+      - name: Regenerate results/summary.json and verify scientific parity
+        run: |
+          python3 run_pilot.py --output /tmp/regen_summary.json
+          python3 -c "
+          import json, math
+
+          committed = json.load(open('results/summary.json'))
+          regen = json.load(open('/tmp/regen_summary.json'))
+          for doc in (committed, regen):
+              doc['config'].pop('python_version', None)
+              doc['config'].pop('numpy_version', None)
+
+          max_float_diff = 0.0
+          mismatches = []
+
+          def compare(a, b, path='root'):
+              global max_float_diff
+              if type(a) is not type(b):
+                  mismatches.append(f'{path}: type {type(a).__name__} != {type(b).__name__} ({a!r} vs {b!r})')
+                  return
+              if isinstance(a, dict):
+                  if set(a.keys()) != set(b.keys()):
+                      mismatches.append(f'{path}: keys differ {set(a.keys()) ^ set(b.keys())}')
+                      return
+                  for k in sorted(a.keys()):
+                      compare(a[k], b[k], f'{path}.{k}')
+              elif isinstance(a, list):
+                  if len(a) != len(b):
+                      mismatches.append(f'{path}: len {len(a)} != {len(b)}')
+                      return
+                  for i, (x, y) in enumerate(zip(a, b)):
+                      compare(x, y, f'{path}[{i}]')
+              elif isinstance(a, float):
+                  diff = abs(a - b)
+                  if diff > max_float_diff:
+                      max_float_diff = diff
+                  if not math.isclose(a, b, rel_tol=1e-12, abs_tol=1e-12):
+                      mismatches.append(f'{path}: float {a!r} != {b!r} (diff={diff:.3e})')
+              else:
+                  if a != b:
+                      mismatches.append(f'{path}: {a!r} != {b!r}')
+
+          compare(committed, regen)
+          if mismatches:
+              for line in mismatches[:20]:
+                  print('MISMATCH:', line)
+              raise AssertionError(f'{len(mismatches)} parity mismatches against results/summary.json')
+          print(f'Scientific parity verified against committed results/summary.json (exact on all counts/keys; max float delta={max_float_diff:.3e})')
+          "
